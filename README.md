@@ -1,6 +1,6 @@
 # TensorFerry
 
-TensorFerry streams weights from disk, Hugging Face, or object storage so large GPU models can start sooner and use less host RAM. In an ESM-C 6B benchmark on a G4 GPU VM, streaming from GCS cut time to first prediction from **70 seconds to 34–36 seconds** and peak host RAM from **25.5 GiB to 2.8 GiB**.
+TensorFerry streams weights from disk, Hugging Face, or object storage so large GPU models can start sooner and use less host RAM. In an ESM-C 6B (fp32, 24GiB) benchmark on a Google Cloud G4 GPU VM, streaming from GCS cut time to first prediction from **70 seconds to 34–36 seconds** and peak host RAM from **25.5 GiB to 2.8 GiB**.
 
 To load a full model, give TensorFerry a PyTorch module or a JAX pytree. It assembles the weights in the layout and dtype your model expects. Device transfers can begin as soon as the first weights are ready, while the rest are still loading.
 
