@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="476" viewBox="0 64 1040 476" role="img" aria-label="JAX loading timelines and peak host memory" aria-describedby="desc">
+  <desc id="desc">The download-first example loads a full checkpoint before remapping, transfer, compilation, and prediction. TensorFerry reads selected ranges, remaps and transfers ready weights, and lets JAX compile from shapes in parallel. Prediction waits for both the weights and the compiled program. The timelines are illustrative. In a separate ESM-C 6B benchmark, peak model-process RSS through the first prediction was 25.5 GiB with the download-first loader and 2.8 GiB with TensorFerry.</desc>
+  <defs>
+    <style>
+      text { font-family: Inter, "Helvetica Neue", Arial, sans-serif; fill: #182d35; }
+      .heading { font-size: 23px; font-weight: 700; letter-spacing: -.5px; }
+      .note { font-size: 15px; fill: #465d64; }
+      .lane { font-size: 16px; font-weight: 600; fill: #34525a; }
+      .stage { font-size: 16px; font-weight: 600; text-anchor: middle; dominant-baseline: central; }
+      .io { fill: #dcecf8; }
+      .host { fill: #fce8b3; }
+      .device { fill: #cbe9d9; }
+      .compile { fill: #e8e3f5; }
+      .predict { fill: #184e49; }
+      .predict-text { fill: white; }
+      .guide { fill: none; stroke: #ced9d6; stroke-dasharray: 2 5; }
+      .rule { stroke: #c1cfca; }
+      .connector { fill: none; stroke: #57776f; stroke-width: 1.6; }
+      .junction { fill: #57776f; }
+      .metric { font-size: 17px; font-weight: 700; }
+      .baseline-ram { fill: #81939a; }
+      .stream-ram { fill: #236c60; }
+      @media (prefers-color-scheme: dark) {
+        text { fill: #eff4f2; }
+        .note, .lane { fill: #bfd0cb; }
+        .io { fill: #25495e; }
+        .host { fill: #5e4c24; }
+        .device { fill: #285445; }
+        .compile { fill: #4b4061; }
+        .predict, .stream-ram { fill: #93d3ba; }
+        .predict-text { fill: #102d26; }
+        .guide, .rule { stroke: #42534e; }
+        .connector { stroke: #95aca3; }
+        .junction { fill: #95aca3; }
+      }
+    </style>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+      <path class="connector" d="M1 1 7 4 1 7"/>
+    </marker>
+  </defs>
+
+  <g aria-label="Without TensorFerry, a download-first example">
+    <text class="heading" x="16" y="92">Without TensorFerry</text>
+    <text class="note" x="968" y="92" text-anchor="end">Illustrative timing</text>
+    <path class="connector" d="M978 87h43" marker-end="url(#arrow)"/>
+
+    <rect class="io" x="164" y="108" width="275" height="36"/>
+    <text class="stage" x="301.5" y="126">Download full checkpoint</text>
+    <rect class="host" x="442" y="108" width="159" height="36"/>
+    <text class="stage" x="521.5" y="126">Load, remap, cast</text>
+    <rect class="device" x="604" y="108" width="127" height="36"/>
+    <text class="stage" x="667.5" y="126">To device</text>
+    <rect class="compile" x="734" y="108" width="181" height="36"/>
+    <text class="stage" x="824.5" y="126">Compile</text>
+    <rect class="predict" x="918" y="108" width="106" height="36"/>
+    <text class="stage predict-text" x="971" y="126">Predict</text>
+  </g>
+
+  <g aria-label="With TensorFerry">
+    <text class="heading" x="16" y="191">With TensorFerry</text>
+    <path class="guide" d="M164 202v200 M379 202v200 M594 202v200 M809 202v200 M1024 202v200"/>
+    <g class="lane">
+      <text x="16" y="229">Storage</text>
+      <text x="16" y="270">Host</text>
+      <text x="16" y="311">Device</text>
+      <text x="16" y="352">Compiler</text>
+      <text x="16" y="393">Inference</text>
+    </g>
+
+    <rect class="io" x="164" y="207" width="80" height="32"/>
+    <text class="stage" x="204" y="223">Index</text>
+    <rect class="io" x="247" y="207" width="239" height="32"/>
+    <text class="stage" x="366.5" y="223">Read selected ranges</text>
+    <rect class="host" x="309" y="248" width="219" height="32"/>
+    <text class="stage" x="418.5" y="264">Remap + cast</text>
+    <rect class="device" x="379" y="289" width="215" height="32"/>
+    <text class="stage" x="486.5" y="305">Transfer ready weights</text>
+    <rect class="compile" x="164" y="330" width="181" height="32"/>
+    <text class="stage" x="254.5" y="346">Compile from shapes</text>
+
+    <!-- Prediction requires both the transferred weights and the compiled function. -->
+    <path class="connector" d="M594 305h14v82 M345 346h263"/>
+    <path class="junction" d="m608 342 4 4-4 4-4-4z"/>
+    <path class="connector" d="M608 387h16" marker-end="url(#arrow)"/>
+    <rect class="predict" x="629" y="371" width="106" height="32"/>
+    <text class="stage predict-text" x="682" y="387">Predict</text>
+  </g>
+
+  <g aria-label="ESM-C 6B benchmark">
+    <path class="rule" d="M16 431H1024"/>
+    <text class="heading" x="16" y="470">Peak host RAM</text>
+    <text class="note" x="16" y="496">ESM-C 6B · GCS to CUDA · bfloat16</text>
+    <text class="note" x="16" y="518">Process RSS through first prediction</text>
+
+    <text class="note" x="515" y="466">Download first</text>
+    <text class="metric" x="1024" y="466" text-anchor="end">25.5 GiB</text>
+    <rect class="baseline-ram" x="515" y="475" width="509" height="9"/>
+    <text class="note" x="515" y="512">TensorFerry</text>
+    <text class="metric" x="1024" y="512" text-anchor="end">2.8 GiB</text>
+    <rect class="stream-ram" x="515" y="521" width="55.89" height="9"/>
+  </g>
+</svg>
