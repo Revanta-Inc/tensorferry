@@ -14,7 +14,7 @@ To load a full model, give tensorferry a PyTorch module or a JAX pytree. It asse
 
 ## From checkpoint to first JAX prediction
 
-![Two JAX workflows from checkpoint to first prediction. tensorferry overlaps selected reads, remapping, device transfers, and compilation. In a separate ESM-C 6B GPU benchmark, the model process peaked at 2.8 GiB of host RAM with tensorferry versus 25.5 GiB with the download-first loader.](docs/checkpoint-to-prediction.svg)
+![Two JAX workflows from checkpoint to first prediction. tensorferry overlaps selected reads, remapping, device transfers, and compilation. In a separate ESM-C 6B GPU benchmark, the model process peaked at 2.8 GiB of host RAM with tensorferry versus 25.5 GiB with the download-first loader.](https://raw.githubusercontent.com/Revanta-Inc/tensorferry/main/docs/checkpoint-to-prediction.svg)
 
 ## Install
 
