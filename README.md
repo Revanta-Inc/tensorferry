@@ -1,12 +1,12 @@
 # TensorFerry
 
-TensorFerry streams model weights from disk or object storage. It reads safetensors and NumPy `.npz` checkpoints by byte range, so you can fetch a single embedding table as a NumPy array without downloading the whole model.
+TensorFerry streams weights from disk, Hugging Face, or object storage so large GPU models can start sooner and use less host RAM. In an ESM-C 6B benchmark on a G4 GPU VM, streaming from GCS cut time to first prediction from **70 seconds to 34–36 seconds** and peak host RAM from **25.5 GiB to 2.8 GiB**.
 
 To load a full model, give TensorFerry a PyTorch module or a JAX pytree. It assembles the weights in the layout and dtype your model expects. Device transfers can begin as soon as the first weights are ready, while the rest are still loading.
 
 ## Features
 
-- **Fetch tensors by name** from single-file or sharded checkpoints on disk, cloud storage, or the Hugging Face Hub.
+- **Fetch tensors by name** from single-file or sharded checkpoints on disk, cloud storage, or Hugging Face.
 - **Assemble model weights** by stacking, concatenating, or casting tensors as they load.
 - **Load in the background** so device transfers and compilation can overlap checkpoint reads.
 - **Reduce peak host memory** by releasing staging buffers as finished weights move onto the GPU.
@@ -26,7 +26,7 @@ uv add tensorferry
 
 ## Read the embeddings from ESM-2
 
-The 8M-parameter ESM-2 model stores its token embeddings in a 29.9 MiB checkpoint on the Hugging Face Hub. To fetch just the embedding table, pass its key to `load_arrays`. With caching disabled, `track_downloads` counts the bytes it takes to read the table from the Hub.
+The 8M-parameter ESM-2 model stores its token embeddings in a 29.9 MiB checkpoint on Hugging Face. To fetch just the embedding table, pass its key to `load_arrays`. With caching disabled, `track_downloads` counts the bytes it takes to read the table from the Hub.
 
 ```python
 import tensorferry as tf
