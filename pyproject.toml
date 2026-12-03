@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tensorferry"
+version = "0.1.0"
+readme = "README.md"
+description = "Streaming checkpoint loading for NumPy, JAX, and PyTorch"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Revanta" }]
+dependencies = ["numpy>=2", "ml-dtypes>=0.5", "obstore>=0.11.1"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["tensorferry", "tensorferry.*"]
+namespaces = false
+
+[project.urls]
+Repository = "https://github.com/Revanta-Inc/tensorferry"
+
+[dependency-groups]
+dev = ["pytest>=8", "safetensors>=0.4.5", "fsspec", "ruff>=0.9", "ty>=1.0.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["remote: reads or writes a real object store"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "N", "C4", "PIE", "PT", "PTH", "ANN"]
+ignore = [
+  "F722",    # jaxtyping shape specs (`Float[Array, "n c"]`) are not forward refs
+  "UP037",   # ...and their quotes are necessary
+  "E741",    # l/I/O are conventional tensor-axis names here
+  "N803",    # argument names mirror the paper and checkpoint (Q, K, V, N_step)
+  "N806",    # ditto for locals
+  "ANN401",  # Any is legitimate in the pytree/feature-dict plumbing
+  "SIM108",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["ANN", "B018"]
+"scripts/*" = ["ANN", "E501", "B023", "T201", "N812", "C408", "E402", "PTH111", "PT018"]
+
+[tool.ty.environment]
+root = ["./src", "."]
+python-version = "3.12"
+
+[tool.ty.analysis]
+allowed-unresolved-imports = ["jax", "jax.**", "torch", "torch.**", "equinox"]
+
+[tool.ty.rules]
+unused-ignore-comment = "ignore"

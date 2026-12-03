@@ -24,8 +24,6 @@ TensorFerry requires Python 3.12 or newer. Once the first release is on PyPI, ad
 uv add tensorferry
 ```
 
-This install supports local files and HTTP(S), S3, GCS, and Hugging Face Hub (`hf://`) URLs.
-
 ## Read the embeddings from ESM-2
 
 The 8M-parameter ESM-2 model stores its token embeddings in a 29.9 MiB checkpoint on the Hugging Face Hub. To fetch just the embedding table, pass its key to `load_arrays`. With caching disabled, `track_downloads` counts the bytes it takes to read the table from the Hub.
@@ -124,7 +122,7 @@ Once it has a plan, TensorFerry groups nearby weights into byte ranges it can re
 
 A local safetensors file can back compatible NumPy arrays and CPU PyTorch tensors directly through a copy-on-write memory map. For GPU loads, TensorFerry releases host staging buffers as transfers finish. The `staging_bytes` setting on `tf.StreamingLoader` controls the budget for those buffers. A read that needs more room can run on its own.
 
-In an archived ESM-C 6B benchmark, the download-first workflow fetched six float32 shards from GCS and loaded them with `EsmcModel.from_pretrained`. TensorFerry streamed the same weights to CUDA. Both used bfloat16 on the GPU and ran in fresh JAX processes on a G4 VM in the bucket's region. Through the first prediction, the model process's peak resident set size was **25.5 GiB** with the download-first loader and **2.8 GiB** with TensorFerry. [Archived benchmark results](https://github.com/Revanta-Inc/tensorferry/blob/fdbe378feab9de4df292bbc245a666056cd1a3f7/README.md#numbers)
+In an archived ESM-C 6B benchmark, the download-first workflow fetched six float32 shards from GCS and loaded them with `EsmcModel.from_pretrained`. TensorFerry streamed the same weights to CUDA. Both used bfloat16 on the GPU and ran in fresh JAX processes on a G4 VM in the bucket's region. Through the first prediction, the model process's peak resident set size was **25.5 GiB** with the download-first loader and **2.8 GiB** with TensorFerry.
 
 While a load runs, `pending.progress` counts completed output bytes. The download counter in the ESM-2 example measures bytes received over the network, which can be much smaller on a cache hit. [Progress and cancellation](docs/loading.md#monitor-a-background-load)
 

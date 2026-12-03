@@ -89,7 +89,7 @@
   <g aria-label="ESM-C 6B benchmark">
     <path class="rule" d="M16 431H1024"/>
     <text class="heading" x="16" y="470">Peak host RAM</text>
-    <text class="note" x="16" y="496">ESM-C 6B · GCS to CUDA · bfloat16</text>
+    <text class="note" x="16" y="496">ESM-C 6B, HF to CUDA, fp32 to bf16</text>
     <text class="note" x="16" y="518">Process RSS through first prediction</text>
 
     <text class="note" x="515" y="466">Download first</text>
