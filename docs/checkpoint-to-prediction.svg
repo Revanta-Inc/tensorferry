@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1040" height="476" viewBox="0 64 1040 476" role="img" aria-label="JAX loading timelines and peak host memory" aria-describedby="desc">
-  <desc id="desc">The download-first example loads a full checkpoint before remapping, transfer, compilation, and prediction. TensorFerry reads selected ranges, remaps and transfers ready weights, and lets JAX compile from shapes in parallel. Prediction waits for both the weights and the compiled program. The timelines are illustrative. In a separate ESM-C 6B benchmark, peak model-process RSS through the first prediction was 25.5 GiB with the download-first loader and 2.8 GiB with TensorFerry.</desc>
+  <desc id="desc">The download-first example loads a full checkpoint before remapping, transfer, compilation, and prediction. tensorferry reads selected ranges, remaps and transfers ready weights, and lets JAX compile from shapes in parallel. Prediction waits for both the weights and the compiled program. The timelines are illustrative. In a separate ESM-C 6B benchmark, peak model-process RSS through the first prediction was 25.5 GiB with the download-first loader and 2.8 GiB with tensorferry.</desc>
   <defs>
     <style>
       text { font-family: Inter, "Helvetica Neue", Arial, sans-serif; fill: #182d35; }
@@ -39,8 +39,8 @@
     </marker>
   </defs>
 
-  <g aria-label="Without TensorFerry, a download-first example">
-    <text class="heading" x="16" y="92">Without TensorFerry</text>
+  <g aria-label="Without tensorferry, a download-first example">
+    <text class="heading" x="16" y="92">Without tensorferry</text>
     <text class="note" x="968" y="92" text-anchor="end">Illustrative timing</text>
     <path class="connector" d="M978 87h43" marker-end="url(#arrow)"/>
 
@@ -56,8 +56,8 @@
     <text class="stage predict-text" x="971" y="126">Predict</text>
   </g>
 
-  <g aria-label="With TensorFerry">
-    <text class="heading" x="16" y="191">With TensorFerry</text>
+  <g aria-label="With tensorferry">
+    <text class="heading" x="16" y="191">With tensorferry</text>
     <path class="guide" d="M164 202v200 M379 202v200 M594 202v200 M809 202v200 M1024 202v200"/>
     <g class="lane">
       <text x="16" y="229">Storage</text>
@@ -95,7 +95,7 @@
     <text class="note" x="515" y="466">Download first</text>
     <text class="metric" x="1024" y="466" text-anchor="end">25.5 GiB</text>
     <rect class="baseline-ram" x="515" y="475" width="509" height="9"/>
-    <text class="note" x="515" y="512">TensorFerry</text>
+    <text class="note" x="515" y="512">tensorferry</text>
     <text class="metric" x="1024" y="512" text-anchor="end">2.8 GiB</text>
     <rect class="stream-ram" x="515" y="521" width="55.89" height="9"/>
   </g>

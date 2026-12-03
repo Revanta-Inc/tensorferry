@@ -1,4 +1,4 @@
-"""Progress shared by the TensorFerry loads started in a Python context."""
+"""Progress shared by the tensorferry loads started in a Python context."""
 
 from collections.abc import Buffer, Callable, Generator
 from contextlib import contextmanager

@@ -14,7 +14,7 @@ If you have a PyTorch module or a mapping of tensor names to template tensors, `
 
 ## Combine sources or bring a storage client
 
-When weights live in several files, you can pass a list such as `["encoder.safetensors", "head.npz"]` to `index` or any of the loaders. You can also include a mapping of names to in-memory arrays in that list. TensorFerry builds one index across the sources, so each tensor name must be unique.
+When weights live in several files, you can pass a list such as `["encoder.safetensors", "head.npz"]` to `index` or any of the loaders. You can also include a mapping of names to in-memory arrays in that list. tensorferry builds one index across the sources, so each tensor name must be unique.
 
 For a private Hugging Face repository, an `hf://` URL uses `HF_TOKEN` or the locally saved Hub token. To reuse a storage client you already have, pass the object name and the store separately. For example, `tf.index("model.safetensors", store=tf.FsspecStore(fs, root="bucket/checkpoints"))` uses your existing fsspec filesystem `fs`. For an obstore client, use `store=tf.ObjectStore(client)`.
 
@@ -43,15 +43,15 @@ You can also choose placement per tensor. In PyTorch, `device` can be a function
 
 `pending.result(timeout=30)` waits up to 30 seconds. A timeout leaves the load running. Call `pending.cancel()` to stop an active load, then `.result()` will raise `concurrent.futures.CancelledError` once cancellation takes effect.
 
-For a progress display, choose the counter that matches what you're showing. `pending.progress` returns completed and total output bytes for one load. For TensorFerry's built-in remote stores, `tf.track_downloads()` counts payload bytes across loads started inside its context, including header reads. Its `snapshot()` returns bytes received and an estimated total. The total can be `None` during discovery and can change as loads start or finish.
+For a progress display, choose the counter that matches what you're showing. `pending.progress` returns completed and total output bytes for one load. For tensorferry's built-in remote stores, `tf.track_downloads()` counts payload bytes across loads started inside its context, including header reads. Its `snapshot()` returns bytes received and an estimated total. The total can be `None` during discovery and can change as loads start or finish.
 
 ## Configure the disk cache
 
-TensorFerry uses a disk cache by default for checkpoint loads and index reads. The cache lives in `$XDG_CACHE_HOME/tensorferry` or, if unset, `~/.cache/tensorferry`. If the platform lacks POSIX file locks or `preadv`, or the default directory is unavailable, reads proceed uncached.
+tensorferry uses a disk cache by default for checkpoint loads and index reads. The cache lives in `$XDG_CACHE_HOME/tensorferry` or, if unset, `~/.cache/tensorferry`. If the platform lacks POSIX file locks or `preadv`, or the default directory is unavailable, reads proceed uncached.
 
 Set `TENSORFERRY_CACHE` to a directory to choose another location, or set it to `off` to disable caching. You can also pass `cache=False` to bypass the cache for one call, or pass a directory or `Cache` instance to override the environment. For calls that omit `cache`, `TENSORFERRY_CACHE_MAX_BYTES` sets the shared disk budget.
 
-`tf.Cache(root, max_bytes="20G")` gives cached source ranges and converted arrays a shared disk budget. TensorFerry makes room by evicting the least recently used entries it can release. A source file larger than the budget bypasses the source cache even if you request only one small tensor. To keep just one kind of data, set `sources=False` or `arrays=False`.
+`tf.Cache(root, max_bytes="20G")` gives cached source ranges and converted arrays a shared disk budget. tensorferry makes room by evicting the least recently used entries it can release. A source file larger than the budget bypasses the source cache even if you request only one small tensor. To keep just one kind of data, set `sources=False` or `arrays=False`.
 
 For mutable remote objects, `revalidate=True` checks the store's version or ETag when the cache first opens each file. If the store supplies no version identifier, the revalidating cache reads that source directly. For a pinned URL, the default policy lets a later run use the ranges already on disk even when the remote store is unavailable.
 
