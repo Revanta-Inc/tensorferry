@@ -155,6 +155,7 @@ def test_download_progress_streams_chunks_and_untracked_uses_get_range(monkeypat
     chunk1_recorded, release_chunk2 = threading.Event(), threading.Event()
     split = weights.nbytes // 2
     prefetched = []
+    stream_chunk_sizes: list[int] = []
 
     def stream_get(backend, name, *, options):
         result = get(backend, name, options=options)
@@ -162,13 +163,15 @@ def test_download_progress_streams_chunks_and_untracked_uses_get_range(monkeypat
         if isinstance(byte_range, tuple) and byte_range[0] > 0:
             data = bytes(result.bytes())
 
-            def chunks():
-                yield data[:split]
-                chunk1_recorded.set()
-                assert release_chunk2.wait(10)
-                yield data[split:]
+            class _FakeResult:
+                def stream(self, min_chunk_size: int = 10 << 20):
+                    stream_chunk_sizes.append(min_chunk_size)
+                    yield data[:split]
+                    chunk1_recorded.set()
+                    assert release_chunk2.wait(10)
+                    yield data[split:]
 
-            return chunks()
+            return _FakeResult()
         start, stop = result.range
         prefetched.append(stop - start)
         return result
@@ -183,6 +186,7 @@ def test_download_progress_streams_chunks_and_untracked_uses_get_range(monkeypat
             release_chunk2.set()
             np.testing.assert_array_equal(pending.result(timeout=10)["weights"], weights)
             assert progress.snapshot() == (before + weights.nbytes, before + weights.nbytes)
+            assert stream_chunk_sizes == [512 << 10]
     finally:
         release_chunk2.set()
 

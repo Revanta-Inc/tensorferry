@@ -178,6 +178,10 @@ class CallbackStore:
         return self.size_fn(name)
 
 
+# Chunk size for obstore streaming reads when download progress is tracked (obstore's default is 10 MiB).
+_PROGRESS_CHUNK_BYTES = 512 << 10
+
+
 class ObjectStore:
     """Hub authentication uses the supplied token or the locally configured Hugging Face token."""
 
@@ -211,11 +215,29 @@ class ObjectStore:
         if stop <= start:
             return b""
         if self._is_remote and _download.get() is not None:
-            chunks: list[Buffer] = []
-            for chunk in obstore.get(self.store, name, options={"range": (start, stop)}):
+            result = obstore.get(self.store, name, options={"range": (start, stop)})
+            stream = result.stream(min_chunk_size=_PROGRESS_CHUNK_BYTES)
+            first = next(stream, None)
+            if first is None:
+                return b""
+            _record_read(first)
+            span = getattr(result, "range", None)
+            expected = stop - start if span is None else span[1] - span[0]
+            if len(first) >= expected:
+                return first
+            out = np.empty(expected, np.uint8)
+            at = len(first)
+            out[:at] = np.frombuffer(first, np.uint8)
+            for chunk in stream:
                 _record_read(chunk)
-                chunks.append(chunk)
-            return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+                n = len(chunk)
+                if at + n > out.size:
+                    grown = np.empty(at + n, np.uint8)
+                    grown[:at] = out[:at]
+                    out = grown
+                out[at : at + n] = np.frombuffer(chunk, np.uint8)
+                at += n
+            return out[:at]
         data = obstore.get_range(self.store, name, start=start, end=stop)
         if self._is_remote:
             _record_read(data)
