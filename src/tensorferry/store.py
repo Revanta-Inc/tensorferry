@@ -11,7 +11,7 @@ from urllib.parse import quote, unquote
 import numpy as np
 import obstore.store
 
-from tensorferry.progress import _record_read
+from tensorferry.progress import _download, _record_read
 
 __all__ = [
     "Blob",
@@ -210,6 +210,12 @@ class ObjectStore:
     def fetch(self, name: str, start: int, stop: int) -> Buffer:
         if stop <= start:
             return b""
+        if self._is_remote and _download.get() is not None:
+            chunks: list[Buffer] = []
+            for chunk in obstore.get(self.store, name, options={"range": (start, stop)}):
+                _record_read(chunk)
+                chunks.append(chunk)
+            return chunks[0] if len(chunks) == 1 else b"".join(chunks)
         data = obstore.get_range(self.store, name, start=start, end=stop)
         if self._is_remote:
             _record_read(data)

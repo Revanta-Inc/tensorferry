@@ -47,26 +47,29 @@ def test_download_progress_tracks_shards_cache_gaps_and_npz(monkeypatch, tmp_pat
     shard_started, release_shard = threading.Event(), threading.Event()
     npz_started, release_npz = threading.Event(), threading.Event()
     received_npz = []
-    get_range, get = obstore.get_range, obstore.get
+    get = obstore.get
 
-    def read_range(store, name, *, start, end):
-        if name == shard_name and start > 0:
-            shard_started.set()
-            assert release_shard.wait(10)
-        data = get_range(store, name, start=start, end=end)
+    def fail_range(*args, **kwargs):
+        raise AssertionError("expected tracked reads to stream via obstore.get")
+
+    def read_get(store, name, *, options):
+        byte_range = options["range"]
+        if isinstance(byte_range, tuple):
+            if name == shard_name and byte_range[0] > 0:
+                shard_started.set()
+                assert release_shard.wait(10)
+        else:
+            assert name == npz_name
+            npz_started.set()
+            assert release_npz.wait(10)
+        result = get(store, name, options=options)
         if name == npz_name:
-            received_npz.append(memoryview(data).nbytes)
-        return data
+            start, stop = result.range
+            received_npz.append(stop - start)
+        return result
 
-    def read_tail(store, name, *, options):
-        assert name == npz_name
-        npz_started.set()
-        assert release_npz.wait(10)
-        received_npz.append(min(options["range"]["suffix"], archive.getbuffer().nbytes))
-        return get(store, name, options=options)
-
-    monkeypatch.setattr(obstore, "get_range", read_range)
-    monkeypatch.setattr(obstore, "get", read_tail)
+    monkeypatch.setattr(obstore, "get_range", fail_range)
+    monkeypatch.setattr(obstore, "get", read_get)
 
     try:
         with tf.track_downloads() as progress:
@@ -140,3 +143,61 @@ def test_download_progress_excludes_local_object_store():
     with tf.track_downloads() as progress:
         tf.load_arrays("weights.safetensors", store=tf.ObjectStore(backing), cache=False).result()
     assert progress.snapshot() == (0, 0)
+
+
+def test_download_progress_streams_chunks_and_untracked_uses_get_range(monkeypatch, remote_store):
+    store, backing = remote_store
+    weights = np.arange(1 << 14, dtype=np.float32)
+    payload = safetensors_bytes({"weights": weights})
+    obstore.put(backing, "weights.safetensors", payload)
+
+    get, get_range = obstore.get, obstore.get_range
+    chunk1_recorded, release_chunk2 = threading.Event(), threading.Event()
+    split = weights.nbytes // 2
+    prefetched = []
+
+    def stream_get(backend, name, *, options):
+        result = get(backend, name, options=options)
+        byte_range = options["range"]
+        if isinstance(byte_range, tuple) and byte_range[0] > 0:
+            data = bytes(result.bytes())
+
+            def chunks():
+                yield data[:split]
+                chunk1_recorded.set()
+                assert release_chunk2.wait(10)
+                yield data[split:]
+
+            return chunks()
+        start, stop = result.range
+        prefetched.append(stop - start)
+        return result
+
+    monkeypatch.setattr(obstore, "get", stream_get)
+    try:
+        with tf.track_downloads() as progress:
+            pending = tf.load_arrays("weights.safetensors", store=store, cache=False)
+            assert chunk1_recorded.wait(10)
+            before = sum(prefetched)
+            assert progress.snapshot() == (before + split, before + weights.nbytes)
+            release_chunk2.set()
+            np.testing.assert_array_equal(pending.result(timeout=10)["weights"], weights)
+            assert progress.snapshot() == (before + weights.nbytes, before + weights.nbytes)
+    finally:
+        release_chunk2.set()
+
+    # Without track_downloads(), fetch keeps using obstore.get_range.
+    range_calls = []
+
+    def fail_get(*args, **kwargs):
+        raise AssertionError("expected untracked fetch to use obstore.get_range")
+
+    def count_get_range(backend, name, *, start, end):
+        range_calls.append((name, start, end))
+        return get_range(backend, name, start=start, end=end)
+
+    monkeypatch.setattr(obstore, "get", fail_get)
+    monkeypatch.setattr(obstore, "get_range", count_get_range)
+    loaded = tf.load_arrays("weights.safetensors", store=store, cache=False).result(timeout=10)
+    np.testing.assert_array_equal(loaded["weights"], weights)
+    assert len(range_calls) >= 2
