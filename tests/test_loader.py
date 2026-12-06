@@ -500,3 +500,62 @@ def test_a_malformed_checkpoint_fails_while_another_header_read_is_stalled():
         assert time.perf_counter() - began < 1.0
     finally:
         gate.set()
+
+
+def test_pending_context_manager_releases_result_and_cancels_inflight():
+    import gc
+    import weakref
+
+    class Payload:
+        pass
+
+    # 1. Completed Pending drops its reference on context exit even while the variable stays in scope.
+    ref: weakref.ReferenceType[Payload] | None = None
+    with tf.Pending(lambda _: Payload(), shape="meta") as p:
+        assert p.shape == "meta"
+        ref = weakref.ref(p.result(timeout=5))
+        assert ref() is not None
+    gc.collect()
+    assert ref() is None
+    with pytest.raises(RuntimeError, match="closed"):
+        p.result()
+    p.close()  # idempotent
+
+    # 2. Closing a derived .then() Pending closes its upstream too.
+    up_ref: weakref.ReferenceType[Payload] | None = None
+    down_ref: weakref.ReferenceType[Payload] | None = None
+    base = tf.Pending(lambda _: Payload())
+    with base.then(lambda _: Payload()) as derived:
+        down_ref = weakref.ref(derived.result(timeout=5))
+        up_ref = weakref.ref(base.result(timeout=5))
+    gc.collect()
+    assert down_ref() is None
+    assert up_ref() is None
+    with pytest.raises(RuntimeError, match="closed"):
+        base.result()
+
+    # 3. Closing while work is still running cancels it and discards the late result without leaking.
+    gate = threading.Event()
+    started = threading.Event()
+    late_ref: weakref.ReferenceType[Payload] | None = None
+
+    def slow(_: tf.Pending[Payload]) -> Payload:
+        nonlocal late_ref
+        started.set()
+        gate.wait(10)
+        obj = Payload()
+        late_ref = weakref.ref(obj)
+        return obj
+
+    with tf.Pending(slow) as inflight:
+        assert started.wait(5)
+    assert inflight._cancelled.is_set()
+    with pytest.raises(RuntimeError, match="closed"):
+        inflight.result()
+    with pytest.raises(RuntimeError, match="closed"):
+        _ = inflight.shape
+    gate.set()
+    inflight._thread.join(timeout=5)
+    gc.collect()
+    assert late_ref is not None
+    assert late_ref() is None
