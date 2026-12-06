@@ -517,6 +517,8 @@ def test_pending_context_manager_releases_result_and_cancels_inflight():
         assert ref() is not None
     gc.collect()
     assert ref() is None
+    assert p.done()
+    assert p.exception() is None
     with pytest.raises(RuntimeError, match="closed"):
         p.result()
     p.close()  # idempotent
