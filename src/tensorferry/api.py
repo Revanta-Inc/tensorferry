@@ -5,7 +5,7 @@ import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
-from typing import Any
+from typing import Any, cast
 
 from tensorferry._pool import check_cancel
 from tensorferry.backend import Backend, NumpyBackend
@@ -85,7 +85,12 @@ class Pending[T]:
         return self._shape.result()
 
     def result(self, timeout: float | None = None) -> T:
-        return self._result.result(timeout)
+        if self._closed:
+            raise RuntimeError("Pending is closed")
+        value = self._result.result(timeout)
+        if self._closed:
+            raise RuntimeError("Pending is closed")
+        return value
 
     def exception(self, timeout: float | None = None) -> BaseException | None:
         return self._result.exception(timeout)
@@ -106,9 +111,14 @@ class Pending[T]:
                 return
             self._closed = True
             self._cancelled.set()
-            closed: Future[T] = Future()
-            closed.set_exception(RuntimeError("Pending is closed"))
             old = self._result
+            closed: Future[T] = Future()
+            if old.done() and not old.cancelled() and (exc := old.exception()) is not None:
+                closed.set_exception(exc)
+            else:
+                if not old.done():
+                    old.set_exception(RuntimeError("Pending is closed"))
+                closed.set_result(cast(T, None))
             self._result = closed
             if not self._shape.done():
                 self._shape.set_exception(RuntimeError("Pending is closed"))
