@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "tensorferry"
 version = "0.2.1"
 readme = "README.md"
-description = "Streaming checkpoint loading for NumPy, JAX, and PyTorch"
+description = "Streaming checkpoint loading for NumPy, JAX, PyTorch, and MLX"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -54,7 +54,7 @@ root = ["./src", "."]
 python-version = "3.12"
 
 [tool.ty.analysis]
-allowed-unresolved-imports = ["jax", "jax.**", "torch", "torch.**", "equinox"]
+allowed-unresolved-imports = ["jax", "jax.**", "torch", "torch.**", "mlx", "mlx.**", "equinox"]
 
 [tool.ty.rules]
 unused-ignore-comment = "ignore"
