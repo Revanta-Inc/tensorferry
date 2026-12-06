@@ -277,3 +277,69 @@ def test_jax_load_with_mlx_backend_produces_mx_arrays_and_jax_shapes(tmp_path):
     ).astype(ml_dtypes.bfloat16)
     np.testing.assert_array_equal(_to_np(loaded["packed"]), expected_packed)
     np.testing.assert_array_equal(np.asarray(loaded["norm"]), weights["norm.weight"])
+
+
+def test_mlx_backend_host_buffer_is_zero_copy_and_batched():
+    from tensorferry.plan import Target
+
+    backend = tfm.MlxBackend(downcast_float64=True)
+
+    # 1. Single host_buffer -> write -> finish returns the exact underlying MLX buffer without copying.
+    t_f32 = Target((1024, 512), np.dtype(np.float32))
+    t_bf16 = Target((1024, 512), np.dtype(ml_dtypes.bfloat16))
+    t_0d = Target((), np.dtype(ml_dtypes.bfloat16))
+    t_empty = Target((0, 4), np.dtype(ml_dtypes.bfloat16))
+    t_f64 = Target((4,), np.dtype(np.float64))
+
+    mx.clear_cache()
+    mx.reset_peak_memory()
+    buf_f32, buf_bf16, buf_0d, buf_empty, buf_f64 = backend.host_buffers([t_f32, t_bf16, t_0d, t_empty, t_f64])
+    peak_after_alloc = mx.get_peak_memory()
+
+    assert buf_f32.flags.writeable
+    assert buf_f32.flags.c_contiguous
+    assert buf_bf16.flags.writeable
+    assert buf_bf16.flags.c_contiguous
+    assert buf_0d.shape == ()
+    assert buf_0d.dtype == np.dtype(ml_dtypes.bfloat16)
+    assert buf_empty.shape == (0, 4)
+    assert buf_empty.dtype == np.dtype(ml_dtypes.bfloat16)
+
+    buf_f32[:] = 2.5
+    buf_bf16[:] = ml_dtypes.bfloat16(-1.5)
+    buf_0d[...] = ml_dtypes.bfloat16(3.25)
+    buf_f64[:] = [1.0, 2.0, 3.0, 4.0]
+
+    arr_f32, arr_bf16, arr_0d, arr_empty, arr_f64 = backend.finish_many(
+        [t_f32, t_bf16, t_0d, t_empty, t_f64], [buf_f32, buf_bf16, buf_0d, buf_empty, buf_f64]
+    )
+    # Peak MLX memory should only grow by the 16-byte float64->float32 downcast, not a duplicate of the 3 MiB buffers.
+    assert mx.get_peak_memory() - peak_after_alloc < 1024
+
+    # Verify GPU kernels observe CPU-written data directly.
+    gpu_sum = mx.sum(arr_f32) + mx.sum(arr_bf16.astype(mx.float32)) + arr_0d.astype(mx.float32)
+    mx.eval(gpu_sum)
+    expected_sum = 1024 * 512 * (2.5 - 1.5) + 3.25
+    np.testing.assert_allclose(float(gpu_sum.item()), expected_sum, rtol=1e-5)
+    assert arr_empty.shape == (0, 4)
+    assert arr_empty.dtype == mx.bfloat16
+    assert arr_f64.dtype == mx.float32
+    np.testing.assert_array_equal(np.asarray(arr_f64), np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32))
+
+    # 2. A sub-slice of a host_buffer must copy safely rather than aliasing the full buffer.
+    big = backend.host_buffer(Target((6, 4), np.dtype(np.float32)))
+    big[:] = np.arange(24, dtype=np.float32).reshape(6, 4)
+    sub = backend.finish(Target((2, 4), np.dtype(np.float32)), big[2:4])
+    assert tuple(sub.shape) == (2, 4)
+    np.testing.assert_array_equal(np.asarray(sub), np.arange(8, 16, dtype=np.float32).reshape(2, 4))
+
+    # 3. CPU float64 host_buffer works directly when downcast_float64=False.
+    if hasattr(mx, "float64"):
+        cpu_backend = tfm.MlxBackend(downcast_float64=False)
+        t_cpu = Target((3,), np.dtype(np.float64))
+        buf_cpu = cpu_backend.host_buffer(t_cpu)
+        buf_cpu[:] = [1.125, 2.25, 3.5]
+        out_cpu = cpu_backend.finish(t_cpu, buf_cpu)
+        assert out_cpu.dtype == mx.float64
+        with mx.stream(mx.cpu):
+            np.testing.assert_array_equal(np.asarray(out_cpu), np.array([1.125, 2.25, 3.5], dtype=np.float64))

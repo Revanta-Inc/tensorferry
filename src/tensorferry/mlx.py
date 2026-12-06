@@ -103,6 +103,52 @@ def _from_prepared(raw: np.ndarray, shape: tuple[int, ...], is_bf16: bool) -> mx
     return arr.reshape(shape) if tuple(arr.shape) != shape else arr
 
 
+def _storage_dtype(dtype: np.dtype, *, downcast_float64: bool) -> mx.Dtype | None:
+    """MLX dtype backing a direct writable host view, or None to fall back to NumPy."""
+    if not dtype.isnative:
+        return None
+    if dtype == _BF16_NP:
+        return mx.uint16
+    if dtype == np.float64:
+        if downcast_float64 or not hasattr(mx, "float64"):
+            return None
+        return mx.float64
+    return _NUMPY_TO_MLX.get(dtype)
+
+
+def _alloc_zero(shape: tuple[int, ...], dtype: mx.Dtype) -> mx.array:
+    """Allocate a fresh MLX buffer (must be called under ``_EVAL_LOCK``)."""
+    if dtype == getattr(mx, "float64", None):
+        with mx.stream(mx.cpu):
+            return mx.zeros(shape, dtype=dtype)
+    return mx.zeros(shape, dtype=dtype)
+
+
+def _view_mlx(arr: mx.array, target: Target) -> np.ndarray:
+    """Zero-copy writable C-contiguous NumPy view directly into an evaluated MLX buffer."""
+    return np.frombuffer(memoryview(arr), dtype=target.dtype).reshape(target.shape)
+
+
+def _owned_mlx(buffer: np.ndarray, *, downcast_float64: bool) -> tuple[mx.array, bool] | None:
+    """If ``buffer`` is a direct zero-offset view of an ``mx.array`` from ``host_buffer``, return ``(arr, is_bf16)``."""
+    if not buffer.flags.c_contiguous:
+        return None
+    storage = _storage_dtype(buffer.dtype, downcast_float64=downcast_float64)
+    if storage is None:
+        return None
+    cur: Any = buffer.base
+    while isinstance(cur, np.ndarray):
+        cur = cur.base
+    if not isinstance(cur, memoryview) or not isinstance(cur.obj, mx.array):
+        return None
+    arr = cur.obj
+    if arr.dtype != storage or tuple(arr.shape) != buffer.shape or arr.nbytes != buffer.nbytes:
+        return None
+    if buffer.nbytes > 0 and buffer.ctypes.data != np.frombuffer(cur, np.uint8).ctypes.data:
+        return None
+    return arr, buffer.dtype == _BF16_NP
+
+
 class MlxBackend:
     """Streams assembled buffers directly into Apple Silicon MLX arrays.
 
@@ -110,6 +156,11 @@ class MlxBackend:
     or passed as ``backend=MlxBackend()`` to :func:`tensorferry.jax.load` to load
     Equinox/JAX pytrees directly into ``mx.array`` leaves without a duplicate JAX
     host copy. ``target.placement`` is ignored because MLX uses unified memory.
+
+    :meth:`host_buffer` and :meth:`host_buffers` allocate directly in MLX unified
+    memory and hand back writable zero-copy NumPy views, so stacked/concatenated
+    and remote/cast tensors stream straight into the final ``mx.array`` without
+    allocating a host staging copy or leaving freed large malloc blocks behind.
     """
 
     def __init__(self, *, downcast_float64: bool | None = None) -> None:
@@ -128,9 +179,43 @@ class MlxBackend:
         return True
 
     def host_buffer(self, target: Target) -> np.ndarray:
-        return np.empty(target.shape, target.dtype)
+        storage = _storage_dtype(target.dtype, downcast_float64=self.downcast_float64)
+        if storage is None:
+            return np.empty(target.shape, target.dtype)
+        with _EVAL_LOCK:
+            arr = _alloc_zero(target.shape, storage)
+            mx.eval(arr)
+        return _view_mlx(arr, target)
+
+    def host_buffers(self, targets: Sequence[Target]) -> list[np.ndarray]:
+        alloc_indices: list[int] = []
+        alloc_specs: list[tuple[Target, mx.Dtype]] = []
+        out: list[np.ndarray | None] = [None] * len(targets)
+        for i, target in enumerate(targets):
+            storage = _storage_dtype(target.dtype, downcast_float64=self.downcast_float64)
+            if storage is None:
+                out[i] = np.empty(target.shape, target.dtype)
+            else:
+                alloc_indices.append(i)
+                alloc_specs.append((target, storage))
+        if alloc_specs:
+            with _EVAL_LOCK:
+                arrs = [_alloc_zero(target.shape, storage) for target, storage in alloc_specs]
+                mx.eval(*arrs)
+            for idx, (target, _), arr in zip(alloc_indices, alloc_specs, arrs, strict=True):
+                out[idx] = _view_mlx(arr, target)
+        return [buf for buf in out if buf is not None]
 
     def finish(self, target: Target, buffer: np.ndarray) -> mx.array:
+        owned = _owned_mlx(buffer, downcast_float64=self.downcast_float64)
+        if owned is not None:
+            arr, is_bf16 = owned
+            if not is_bf16:
+                return arr
+            with _EVAL_LOCK:
+                out = arr.view(mx.bfloat16)
+                mx.eval(out)
+            return out
         raw, shape, is_bf16 = _prepare_host_buffer(buffer, downcast_float64=self.downcast_float64)
         with _EVAL_LOCK:
             arr = _from_prepared(raw, shape, is_bf16)
@@ -138,12 +223,32 @@ class MlxBackend:
         return arr
 
     def finish_many(self, targets: Sequence[Target], buffers: Sequence[np.ndarray]) -> list[mx.array]:
-        prepared = [_prepare_host_buffer(buf, downcast_float64=self.downcast_float64) for buf in buffers]
-        with _EVAL_LOCK:
-            out = [_from_prepared(raw, shape, is_bf16) for raw, shape, is_bf16 in prepared]
-            if out:
-                mx.eval(*out)
-        return out
+        out: list[mx.array | None] = [None] * len(buffers)
+        need_bf16_view: list[tuple[int, mx.array]] = []
+        need_copy: list[tuple[int, tuple[np.ndarray, tuple[int, ...], bool]]] = []
+        for i, buf in enumerate(buffers):
+            owned = _owned_mlx(buf, downcast_float64=self.downcast_float64)
+            if owned is not None:
+                arr, is_bf16 = owned
+                if is_bf16:
+                    need_bf16_view.append((i, arr))
+                else:
+                    out[i] = arr
+            else:
+                need_copy.append((i, _prepare_host_buffer(buf, downcast_float64=self.downcast_float64)))
+        if need_bf16_view or need_copy:
+            with _EVAL_LOCK:
+                to_eval: list[mx.array] = []
+                for i, arr in need_bf16_view:
+                    viewed = arr.view(mx.bfloat16)
+                    out[i] = viewed
+                    to_eval.append(viewed)
+                for i, (raw, shape, is_bf16) in need_copy:
+                    arr = _from_prepared(raw, shape, is_bf16)
+                    out[i] = arr
+                    to_eval.append(arr)
+                mx.eval(*to_eval)
+        return [arr for arr in out if arr is not None]
 
 
 def _walk_arrays(tree: Any, prefix: str = "") -> Iterable[tuple[str, mx.array]]:
