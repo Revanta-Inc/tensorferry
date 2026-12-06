@@ -343,3 +343,19 @@ def test_mlx_backend_host_buffer_is_zero_copy_and_batched():
         assert out_cpu.dtype == mx.float64
         with mx.stream(mx.cpu):
             np.testing.assert_array_equal(np.asarray(out_cpu), np.array([1.125, 2.25, 3.5], dtype=np.float64))
+
+
+def test_pending_context_manager_frees_mlx_memory(tmp_path):
+    weights = {"w": np.ones((2048, 2048), dtype=np.float32)}  # 16 MiB
+    path = write_safetensors(tmp_path / "big.safetensors", weights)
+
+    mx.clear_cache()
+    base_active = mx.get_active_memory()
+    with tfm.load_arrays(path) as p:
+        assert p.result()["w"].nbytes == 16 * 1024 * 1024
+        assert mx.get_active_memory() >= base_active + 16 * 1024 * 1024
+    # Even though `p` is still in scope, exiting the with-block frees the MLX buffer and clears cache.
+    assert mx.get_active_memory() == base_active
+    assert mx.get_cache_memory() == 0
+    with pytest.raises(RuntimeError, match="closed"):
+        p.result()

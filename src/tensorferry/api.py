@@ -1,5 +1,7 @@
+import contextlib
 import inspect
 import os
+import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
@@ -26,8 +28,23 @@ __all__ = [
 type Source = str | os.PathLike[str] | Blob | Mapping[str, Any]
 
 
+def _clear_mlx_cache() -> None:
+    mx = sys.modules.get("mlx.core")
+    if mx is None:
+        return
+    clear = getattr(mx, "clear_cache", None)
+    if callable(clear):
+        with contextlib.suppress(Exception):
+            clear()
+
+
 class Pending[T]:
-    """The shape is available before the arrays. Use result() to wait for the load and propagate failures."""
+    """The shape is available before the arrays. Use result() to wait for the load and propagate failures.
+
+    May also be used as a context manager (``with load(...) as pending:``): ``__enter__``
+    returns ``self`` so callers keep shape-overlap precompilation, and ``__exit__`` calls
+    :meth:`close` to cancel an in-flight load and drop the held result reference.
+    """
 
     def __init__(self, work: Callable[["Pending[T]"], T], shape: Any = None) -> None:
         self._result: Future[T] = Future()
@@ -35,6 +52,8 @@ class Pending[T]:
         if shape is not None:
             self._shape.set_result(shape)
         self._cancelled = threading.Event()
+        self._closed = False
+        self._lock = threading.Lock()
         self._upstream: Pending[Any] | None = None
         self._done_bytes = 0
         self._total_bytes: int | None = None
@@ -46,11 +65,19 @@ class Pending[T]:
         try:
             value = work(self)
         except BaseException as exc:
-            if not self._shape.done():
-                self._shape.set_exception(exc)
-            self._result.set_exception(exc)
+            with self._lock:
+                if self._closed:
+                    return
+                if not self._shape.done():
+                    self._shape.set_exception(exc)
+                self._result.set_exception(exc)
         else:
-            self._result.set_result(value)
+            with self._lock:
+                if self._closed:
+                    del value
+                    _clear_mlx_cache()
+                    return
+                self._result.set_result(value)
 
     @property
     def shape(self) -> Any:
@@ -71,6 +98,31 @@ class Pending[T]:
         self._cancelled.set()
         if self._upstream is not None:
             self._upstream.cancel()
+
+    def close(self) -> None:
+        """Cancel if still loading and release the held result reference."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._cancelled.set()
+            closed: Future[T] = Future()
+            closed.set_exception(RuntimeError("Pending is closed"))
+            old = self._result
+            self._result = closed
+            if not self._shape.done():
+                self._shape.set_exception(RuntimeError("Pending is closed"))
+            upstream = self._upstream
+        if upstream is not None:
+            upstream.close()
+        del old
+        _clear_mlx_cache()
+
+    def __enter__(self) -> "Pending[T]":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def then[U](self, fn: Callable[[T], U], shape: Any = None) -> "Pending[U]":
         """Cancelling the derived result also cancels the original load."""
