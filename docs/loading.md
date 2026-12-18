@@ -16,7 +16,7 @@ If you have a PyTorch module or a mapping of tensor names to template tensors, `
 
 When weights live in several files, you can pass a list such as `["encoder.safetensors", "head.npz"]` to `index` or any of the loaders. You can also include a mapping of names to in-memory arrays in that list. tensorferry builds one index across the sources, so each tensor name must be unique.
 
-For a private Hugging Face repository, an `hf://` URL uses `HF_TOKEN` or the locally saved Hub token. To reuse a storage client you already have, pass the object name and the store separately. For example, `tf.index("model.safetensors", store=tf.FsspecStore(fs, root="bucket/checkpoints"))` uses your existing fsspec filesystem `fs`. For an obstore client, use `store=tf.ObjectStore(client)`.
+For a private Hugging Face repository, an `hf://` URL uses `HF_TOKEN` or the locally saved Hub token. Remote requests send `tensorferry/<version>` as the HTTP `User-Agent` by default; override it with `tf.ObjectStore(url, user_agent=...)` (or `client_options={"user_agent": ...}`), `tf.set_user_agent(...)`, or the `TENSORFERRY_USER_AGENT` environment variable. To reuse a storage client you already have, pass the object name and the store separately. For example, `tf.index("model.safetensors", store=tf.FsspecStore(fs, root="bucket/checkpoints"))` uses your existing fsspec filesystem `fs`. For an obstore client, use `store=tf.ObjectStore(client)`.
 
 ## Map checkpoint keys to a model
 
