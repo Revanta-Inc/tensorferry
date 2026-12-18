@@ -1,3 +1,4 @@
+from tensorferry._version import __version__ as __version__
 from tensorferry.api import Pending, Source, StoreLike, index, load_arrays
 from tensorferry.backend import Backend, NumpyBackend
 from tensorferry.cache import Cache, CachedStore
@@ -24,12 +25,15 @@ from tensorferry.store import (
     MemoryStore,
     ObjectStore,
     Store,
+    default_user_agent,
     exists,
     hub_token,
     hub_url,
     is_url,
     join,
     resolve,
+    set_user_agent,
+    user_agent,
 )
 
 __all__ = [
@@ -63,6 +67,7 @@ __all__ = [
     "Target",
     "Tensor",
     "build_plan",
+    "default_user_agent",
     "exists",
     "hub_token",
     "hub_url",
@@ -72,5 +77,7 @@ __all__ = [
     "load_arrays",
     "read_index",
     "resolve",
+    "set_user_agent",
     "track_downloads",
+    "user_agent",
 ]

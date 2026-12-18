@@ -11,6 +11,7 @@ from urllib.parse import quote, unquote
 import numpy as np
 import obstore.store
 
+from tensorferry._version import __version__
 from tensorferry.progress import _download, _record_read
 
 __all__ = [
@@ -23,13 +24,58 @@ __all__ = [
     "Store",
     "StoreLike",
     "as_store",
+    "default_user_agent",
     "exists",
     "hub_token",
     "hub_url",
     "is_url",
     "join",
     "resolve",
+    "set_user_agent",
+    "user_agent",
 ]
+
+
+_DEFAULT_USER_AGENT: str = f"tensorferry/{__version__}"
+_user_agent_override: str | None = None
+
+
+def default_user_agent() -> str:
+    """Default HTTP User-Agent string identifying this tensorferry release."""
+    return _DEFAULT_USER_AGENT
+
+
+def _current_user_agent() -> str:
+    if _user_agent_override is not None:
+        return _user_agent_override
+    if env := os.environ.get("TENSORFERRY_USER_AGENT", "").strip():
+        return env
+    return _DEFAULT_USER_AGENT
+
+
+def user_agent() -> str:
+    """Effective HTTP User-Agent: process override, then ``TENSORFERRY_USER_AGENT``, then default."""
+    return _current_user_agent()
+
+
+def set_user_agent(value: str | None) -> None:
+    """Set or reset the process-wide HTTP User-Agent for URL-backed stores.
+
+    Pass ``None`` to clear the override and fall back to ``TENSORFERRY_USER_AGENT``
+    or :func:`default_user_agent`.
+    """
+    global _user_agent_override
+    if value is None:
+        _user_agent_override = None
+        return
+    if not isinstance(value, str) or not (cleaned := value.strip()):
+        raise ValueError("user_agent must be a non-empty string or None")
+    _user_agent_override = cleaned
+
+
+def _has_header(headers: Mapping[str, Any], name: str) -> bool:
+    lower = name.lower()
+    return any(k.lower() == lower for k in headers)
 
 
 @runtime_checkable
@@ -185,16 +231,32 @@ _PROGRESS_CHUNK_BYTES = 512 << 10
 class ObjectStore:
     """Hub authentication uses the supplied token or the locally configured Hugging Face token."""
 
-    def __init__(self, store: Any, *, token: str | None = None, **config: Any) -> None:
+    def __init__(
+        self,
+        store: Any,
+        *,
+        token: str | None = None,
+        user_agent: str | None = None,
+        **config: Any,
+    ) -> None:
         # A store built from a URL is named by it, which is what a cache keys on.
         self.url: str | None = None
         if isinstance(store, str):
             self.url = store.rstrip("/")
             options = dict(config.pop("client_options", None) or {})
+            if user_agent is not None:
+                if not isinstance(user_agent, str) or not (cleaned := user_agent.strip()):
+                    raise ValueError("user_agent must be a non-empty string")
+                if "user_agent" in options:
+                    raise TypeError("pass either user_agent or client_options['user_agent'], not both")
+                options["user_agent"] = cleaned
+            elif "user_agent" not in options and not _has_header(options.get("default_headers") or {}, "user-agent"):
+                options["user_agent"] = _current_user_agent()
             if store.startswith("hf://"):
                 if token := token or hub_token():
                     headers = dict(options.get("default_headers") or {})
-                    headers.setdefault("authorization", f"Bearer {token}")
+                    if not _has_header(headers, "authorization"):
+                        headers["authorization"] = f"Bearer {token}"
                     options["default_headers"] = headers
                 store = hub_url(store)
             elif token is not None:
@@ -202,7 +264,7 @@ class ObjectStore:
             if options:
                 config["client_options"] = options
             store = obstore.store.from_url(store, **config)
-        elif config or token is not None:
+        elif config or token is not None or user_agent is not None:
             raise TypeError("configuration only applies when `store` is a URL")
         self.store = store
         self._is_remote = not isinstance(store, (obstore.store.LocalStore, obstore.store.MemoryStore))
@@ -374,14 +436,14 @@ def resolve(source: str | os.PathLike[str], store: StoreLike | None = None) -> B
         parent, _, name = text.rpartition("/")
         if not name or parent.endswith(":/"):
             raise ValueError(f"{text!r} does not name a file")
-        return Blob(_object_store(parent), name)
+        return Blob(_object_store(parent, user_agent()), name)
     path = Path(text.removeprefix("file://")).expanduser().absolute()
     return Blob(_local_store(str(path.parent)), path.name)
 
 
 @cache
-def _object_store(parent: str) -> ObjectStore:
-    return ObjectStore(parent)
+def _object_store(parent: str, ua: str) -> ObjectStore:
+    return ObjectStore(parent, user_agent=ua)
 
 
 @cache

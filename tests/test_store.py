@@ -91,12 +91,14 @@ def test_the_token_is_found_where_huggingface_hub_finds_it(no_token, monkeypatch
 
 
 def test_the_token_is_sent_and_not_shown(no_token, monkeypatch):
+    monkeypatch.delenv("TENSORFERRY_USER_AGENT", raising=False)
     assert "default_headers" not in (tf.ObjectStore("hf://org/repo").store.client_options or {})
     monkeypatch.setenv("HF_TOKEN", "hf_secret")
     store = tf.ObjectStore("hf://org/repo", client_options={"timeout": "60s"})
     assert store.store.client_options == {
         "default_headers": {"authorization": b"Bearer hf_secret"},
         "timeout": "60s",
+        "user_agent": tf.default_user_agent(),
     }
     assert "hf_secret" not in repr(store)
     assert tf.ObjectStore("hf://org/repo", token="hf_given").store.client_options["default_headers"] == {
@@ -104,6 +106,91 @@ def test_the_token_is_sent_and_not_shown(no_token, monkeypatch):
     }
     with pytest.raises(TypeError, match="hf://"):
         tf.ObjectStore("s3://bucket/prefix", token="hf_given", skip_signature=True, region="auto")
+
+
+@pytest.fixture
+def clean_user_agent(monkeypatch):
+    monkeypatch.delenv("TENSORFERRY_USER_AGENT", raising=False)
+    tf.set_user_agent(None)
+    yield
+    tf.set_user_agent(None)
+
+
+def test_default_user_agent_uses_tensorferry_and_version(clean_user_agent):
+    expected = f"tensorferry/{tf.__version__}"
+    assert tf.default_user_agent() == expected
+    assert tf.user_agent() == expected
+    assert tf.ObjectStore("https://example.com/checkpoints").store.client_options == {"user_agent": expected}
+    assert tf.ObjectStore("s3://bucket/prefix", skip_signature=True, region="auto").store.client_options == {
+        "user_agent": expected
+    }
+
+
+def test_user_agent_override_precedence_and_validation(clean_user_agent, monkeypatch):
+    default = tf.default_user_agent()
+
+    monkeypatch.setenv("TENSORFERRY_USER_AGENT", "   ")
+    assert tf.user_agent() == default
+
+    monkeypatch.setenv("TENSORFERRY_USER_AGENT", "ci-runner/2.0")
+    assert tf.user_agent() == "ci-runner/2.0"
+    assert tf.ObjectStore("https://example.com/a").store.client_options["user_agent"] == "ci-runner/2.0"
+
+    tf.set_user_agent(f"myapp/1.0 {default}")
+    assert tf.user_agent() == f"myapp/1.0 {default}"
+    assert tf.ObjectStore("https://example.com/a").store.client_options["user_agent"] == f"myapp/1.0 {default}"
+
+    # Per-store overrides beat both process-wide and env overrides.
+    assert (
+        tf.ObjectStore("https://example.com/a", user_agent="per-store/3.0").store.client_options["user_agent"]
+        == "per-store/3.0"
+    )
+    assert (
+        tf.ObjectStore("https://example.com/a", client_options={"user_agent": "via-options/4.0"}).store.client_options[
+            "user_agent"
+        ]
+        == "via-options/4.0"
+    )
+    # Explicit User-Agent header in default_headers is left alone.
+    header_opts = tf.ObjectStore(
+        "https://example.com/a", client_options={"default_headers": {"User-Agent": "header/5.0"}}
+    ).store.client_options
+    assert header_opts == {"default_headers": {"user-agent": b"header/5.0"}}
+
+    # Resetting falls back to env, then default.
+    tf.set_user_agent(None)
+    assert tf.user_agent() == "ci-runner/2.0"
+    monkeypatch.delenv("TENSORFERRY_USER_AGENT")
+    assert tf.user_agent() == default
+
+    with pytest.raises(ValueError, match="non-empty"):
+        tf.set_user_agent("")
+    with pytest.raises(ValueError, match="non-empty"):
+        tf.ObjectStore("https://example.com/a", user_agent="  ")
+    with pytest.raises(TypeError, match="not both"):
+        tf.ObjectStore("https://example.com/a", user_agent="a/1", client_options={"user_agent": "b/2"})
+    with pytest.raises(TypeError, match="URL"):
+        tf.ObjectStore(MemoryStore(), user_agent="a/1")
+
+
+def test_resolve_picks_up_user_agent_changes_without_changing_store_url(clean_user_agent, monkeypatch):
+    url = "https://example.com/models/weights.safetensors"
+    b1 = tf.resolve(url)
+    b2 = tf.resolve(url)
+    assert b1.store is b2.store
+    assert b1.store.store.client_options["user_agent"] == tf.default_user_agent()
+
+    tf.set_user_agent("myapp/1.0")
+    b3 = tf.resolve(url)
+    assert b3.store is not b1.store
+    assert b3.store.store.client_options["user_agent"] == "myapp/1.0"
+    assert b3.store.url == b1.store.url == "https://example.com/models"
+
+    tf.set_user_agent(None)
+    monkeypatch.setenv("TENSORFERRY_USER_AGENT", "env-app/2.0")
+    b4 = tf.resolve(url)
+    assert b4.store.store.client_options["user_agent"] == "env-app/2.0"
+    assert b4.store.url == b1.store.url
 
 
 @pytest.mark.remote
