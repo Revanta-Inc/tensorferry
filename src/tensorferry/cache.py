@@ -334,6 +334,9 @@ class CachedStore:
 
     def _entry(self, name: str) -> "_Entry | None":
         """The file's local copy, opened (and with `revalidate`, checked) on first access."""
+        local_path = getattr(self.store, "_local_path", None)
+        if local_path is not None and local_path(name) is not None:
+            return None
         with self._lock:
             if self._known(name):
                 return self._entries[name]

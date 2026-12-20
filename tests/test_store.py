@@ -1,3 +1,4 @@
+import io
 import os
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import pytest
 from obstore.store import MemoryStore
 
 import tensorferry as tf
+from tests._files import safetensors_bytes, seed_hf_cache
 
 # Use an unsigned S3 client to test without credentials.
 ESM2 = "hf://facebook/esm2_t6_8M_UR50D@c731040fcd8d73dceaa04b0a8e6329b345b0f5df/model.safetensors"
@@ -191,6 +193,114 @@ def test_resolve_picks_up_user_agent_changes_without_changing_store_url(clean_us
     b4 = tf.resolve(url)
     assert b4.store.store.client_options["user_agent"] == "env-app/2.0"
     assert b4.store.url == b1.store.url
+
+
+def test_hf_urls_serve_from_local_hf_cache_offline(tmp_path, monkeypatch):
+    hub_cache = tmp_path / "hf_hub"
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub_cache))
+
+    for method in ("get", "get_range", "head"):
+
+        def _fail(*args, _method=method, **kwargs):
+            raise AssertionError(f"unexpected network call: obstore.{_method}")
+
+        monkeypatch.setattr(obstore, method, _fail)
+
+    weights = {"w": np.arange(16, dtype=np.float32)}
+    raw_st = safetensors_bytes(weights)
+
+    buf = io.BytesIO()
+    np.savez(buf, **weights)
+    raw_npz = buf.getvalue()
+
+    commit_main, commit_pin, commit_tag, commit_pr = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+    seed_hf_cache(hub_cache, "org/repo", "model.safetensors", raw_st, revision="main", commit=commit_main)
+    seed_hf_cache(hub_cache, "org/repo", "weights.npz", raw_npz, revision="main", commit=commit_main)
+    seed_hf_cache(hub_cache, "org/repo", "model.safetensors", raw_st, revision=commit_pin, commit=commit_pin)
+    seed_hf_cache(hub_cache, "org/repo", "sub/dir/model.safetensors", raw_st, revision="v1.0.0", commit=commit_tag)
+    seed_hf_cache(hub_cache, "org/repo", "model.safetensors", raw_st, revision="refs/pr/3", commit=commit_pr)
+    seed_hf_cache(hub_cache, "org/data", "model.safetensors", raw_st, kind="datasets", commit=commit_main)
+    seed_hf_cache(hub_cache, "org/app", "model.safetensors", raw_st, kind="spaces", commit=commit_main, symlink=False)
+
+    urls = [
+        "hf://org/repo/model.safetensors",
+        f"hf://org/repo@{commit_pin}/model.safetensors",
+        "hf://org/repo@v1.0.0/sub/dir/model.safetensors",
+        "hf://org/repo@refs%2Fpr%2F3/model.safetensors",
+        "hf://datasets/org/data/model.safetensors",
+        "hf://spaces/org/app/model.safetensors",
+    ]
+    for url in urls:
+        assert tf.exists(url)
+        assert list(tf.index(url)) == ["w"]
+        with tf.track_downloads() as progress:
+            loaded = tf.load_arrays(url).result()
+        assert progress.snapshot() == (0, 0)
+        np.testing.assert_array_equal(loaded["w"], weights["w"])
+
+    with tf.track_downloads() as progress:
+        direct = tf.load_arrays("model.safetensors", store=tf.ObjectStore("hf://org/repo"), cache=False).result()
+        npz_loaded = tf.load_arrays("hf://org/repo/weights.npz", cache=False).result()
+    assert progress.snapshot() == (0, 0)
+    np.testing.assert_array_equal(direct["w"], weights["w"])
+    np.testing.assert_array_equal(npz_loaded["w"], weights["w"])
+
+
+def test_hf_cache_env_var_precedence(tmp_path, monkeypatch):
+    def _weights(val: float) -> bytes:
+        return safetensors_bytes({"w": np.full(4, val, dtype=np.float32)})
+
+    xdg_hub = tmp_path / "xdg" / "huggingface" / "hub"
+    hf_home = tmp_path / "hf_home"
+    legacy_hub = tmp_path / "legacy_hub"
+    hub_cache = tmp_path / "hub_cache"
+
+    seed_hf_cache(xdg_hub, "org/prec", "m.safetensors", _weights(1.0))
+    seed_hf_cache(hf_home / "hub", "org/prec", "m.safetensors", _weights(2.0))
+    seed_hf_cache(legacy_hub, "org/prec", "m.safetensors", _weights(3.0))
+    seed_hf_cache(hub_cache, "org/prec", "m.safetensors", _weights(4.0))
+
+    url = "hf://org/prec/m.safetensors"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert float(tf.load_arrays(url, cache=False).result()["w"][0]) == 1.0
+
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    assert float(tf.load_arrays(url, cache=False).result()["w"][0]) == 2.0
+
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(legacy_hub))
+    assert float(tf.load_arrays(url, cache=False).result()["w"][0]) == 3.0
+
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub_cache))
+    assert float(tf.load_arrays(url, cache=False).result()["w"][0]) == 4.0
+
+
+def test_hf_cache_ignores_broken_symlinks_empty_refs_and_unsafe_paths(tmp_path, monkeypatch):
+    hub_cache = tmp_path / "hf_hub"
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub_cache))
+
+    commit = "b" * 40
+    storage = hub_cache / "models--org--safe"
+    (storage / "refs").mkdir(parents=True)
+    (storage / "refs" / "empty").write_text("   \n", encoding="utf-8")
+    (storage / "refs" / "escape").write_text("../../outside\n", encoding="utf-8")
+    (storage / "refs" / "main").write_text(f"{commit}\n", encoding="utf-8")
+
+    snap = storage / "snapshots" / commit
+    snap.mkdir(parents=True)
+    (snap / "dangling.safetensors").symlink_to("../../blobs/does-not-exist")
+    (snap / "subdir").mkdir()
+    (tmp_path / "secret.safetensors").write_bytes(b"secret")
+
+    from tensorferry.store import _hub_cache_path, _parse_hub_url
+
+    store = tf.ObjectStore("hf://org/safe")
+    assert store._local_path("dangling.safetensors") is None
+    assert store._local_path("subdir") is None
+    assert store._local_path("../secret.safetensors") is None
+    assert store._local_path("/etc/passwd") is None
+    assert tf.ObjectStore("hf://org/safe@empty")._local_path("m.safetensors") is None
+    assert tf.ObjectStore("hf://org/safe@escape")._local_path("m.safetensors") is None
+    assert _hub_cache_path(_parse_hub_url("hf://org/safe@..%2F..%2Foutside"), "m.safetensors") is None
 
 
 @pytest.mark.remote
