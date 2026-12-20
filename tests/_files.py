@@ -1,4 +1,6 @@
+import hashlib
 import json
+import os
 import threading
 from collections.abc import Buffer, Mapping
 from pathlib import Path
@@ -44,6 +46,39 @@ def safetensors_bytes(arrays: Mapping[str, np.ndarray], metadata: dict | None = 
 def write_safetensors(path: Path, arrays: Mapping[str, np.ndarray], **kw: dict) -> Path:
     path.write_bytes(safetensors_bytes(arrays, **kw))
     return path
+
+
+def seed_hf_cache(
+    hub_cache: Path,
+    repo_id: str,
+    filename: str,
+    data: bytes,
+    *,
+    revision: str = "main",
+    commit: str = "a" * 40,
+    kind: str = "models",
+    symlink: bool = True,
+) -> Path:
+    namespace, repo = repo_id.split("/")
+    storage = hub_cache / f"{kind}--{namespace}--{repo}"
+    blob_path = storage / "blobs" / hashlib.sha256(data).hexdigest()
+    blob_path.parent.mkdir(parents=True, exist_ok=True)
+    blob_path.write_bytes(data)
+
+    if revision != commit:
+        ref_path = storage / "refs" / revision
+        ref_path.parent.mkdir(parents=True, exist_ok=True)
+        ref_path.write_text(f"{commit}\n", encoding="utf-8")
+
+    pointer = storage / "snapshots" / commit / filename
+    pointer.parent.mkdir(parents=True, exist_ok=True)
+    if pointer.exists() or pointer.is_symlink():
+        pointer.unlink()
+    if symlink:
+        pointer.symlink_to(os.path.relpath(blob_path, pointer.parent))
+    else:
+        pointer.write_bytes(data)
+    return pointer
 
 
 class RecordingStore(MemoryStore):

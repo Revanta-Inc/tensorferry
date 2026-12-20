@@ -14,11 +14,13 @@ from typing import Any
 
 import ml_dtypes
 import numpy as np
+import obstore
 import pytest
+from obstore.store import MemoryStore as ObstoreMemoryStore
 
 import tensorferry as tf
 from tensorferry.cache import _place, _Ranges, _segment, default_cache_dir, parse_bytes, resolve_cache
-from tests._files import RecordingStore, safetensors_bytes
+from tests._files import RecordingStore, safetensors_bytes, seed_hf_cache
 
 # The tensors exceed the header prefetch so their reads are observable.
 WEIGHTS = {
@@ -625,3 +627,140 @@ def test_parse_bytes():
     assert parse_bytes("1.5M") == 3 << 19
     assert parse_bytes("1000") == 1000
     assert parse_bytes(None) is None
+
+
+def _mock_hf_remote(monkeypatch: pytest.MonkeyPatch, target_url: str) -> tuple[ObstoreMemoryStore, list[str]]:
+    backing = ObstoreMemoryStore()
+    calls: list[str] = []
+    target_store = tf.resolve(f"{target_url}/placeholder").store
+    assert isinstance(target_store, tf.ObjectStore)
+
+    def redirect(method_name: str) -> Any:
+        real = getattr(obstore, method_name)
+
+        def call(backend: Any, path: str, *args: Any, **kwargs: Any) -> Any:
+            if backend is target_store.store:
+                calls.append(f"{method_name}:{path}")
+                return real(backing, path, *args, **kwargs)
+            return real(backend, path, *args, **kwargs)
+
+        return call
+
+    for name in ("get", "get_range", "head"):
+        monkeypatch.setattr(obstore, name, redirect(name))
+    return backing, calls
+
+
+def test_hf_serves_from_hf_cache_and_downloads_go_to_tensorferry_cache(tmp_path, monkeypatch):
+    hub_cache = tmp_path / "hf_hub"
+    tf_cache_dir = tmp_path / "tf_cache"
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub_cache))
+
+    repo_url = "hf://org/cache-demo"
+    backing, remote_calls = _mock_hf_remote(monkeypatch, repo_url)
+
+    local_bytes = safetensors_bytes(WEIGHTS)
+    remote_weights = {k: v + 10.0 for k, v in WEIGHTS.items()}
+    remote_bytes = safetensors_bytes(remote_weights)
+
+    seed_hf_cache(hub_cache, "org/cache-demo", "local.safetensors", local_bytes)
+    obstore.put(backing, "remote.safetensors", remote_bytes)
+
+    cache = tf.Cache(tf_cache_dir)
+
+    with tf.track_downloads() as progress:
+        got_local = tf.load_arrays(f"{repo_url}/local.safetensors", cache=cache).result()
+    _check(got_local, WEIGHTS)
+    assert all(_mapped(a) for a in got_local.values())
+    assert remote_calls == []
+    assert progress.snapshot() == (0, 0)
+    assert _entries(tf_cache_dir, "sources") == []
+
+    with tf.track_downloads() as progress:
+        got_remote = tf.load_arrays(f"{repo_url}/remote.safetensors", cache=cache).result()
+    cache.flush()
+    _check(got_remote, remote_weights)
+    assert remote_calls
+    assert progress.snapshot() == (len(remote_bytes), len(remote_bytes))
+    assert _held(tf_cache_dir, "sources") == ["remote.safetensors"]
+    assert not (hub_cache / "models--org--cache-demo" / "snapshots" / ("a" * 40) / "remote.safetensors").exists()
+
+    remote_calls.clear()
+    with tf.track_downloads() as warm:
+        got_remote_again = tf.load_arrays(f"{repo_url}/remote.safetensors", cache=tf.Cache(tf_cache_dir)).result()
+    _check(got_remote_again, remote_weights)
+    assert remote_calls == []
+    assert warm.snapshot() == (0, 0)
+
+    # Once present in HF cache too, HF cache takes precedence over tensorferry's cache.
+    updated_weights = {k: v + 20.0 for k, v in WEIGHTS.items()}
+    seed_hf_cache(hub_cache, "org/cache-demo", "remote.safetensors", safetensors_bytes(updated_weights))
+    _check(tf.load_arrays(f"{repo_url}/remote.safetensors", cache=cache).result(), updated_weights)
+    assert remote_calls == []
+
+
+def test_hf_sharded_checkpoint_mixes_hf_cache_and_tensorferry_cache(tmp_path, monkeypatch):
+    hub_cache = tmp_path / "hf_hub"
+    tf_cache_dir = tmp_path / "tf_cache"
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub_cache))
+
+    repo_url = "hf://org/sharded-demo"
+    backing, remote_calls = _mock_hf_remote(monkeypatch, repo_url)
+
+    shard1_bytes = safetensors_bytes({"a": WEIGHTS["a"]})
+    shard2_bytes = safetensors_bytes({"b": WEIGHTS["b"]})
+    index_bytes = json.dumps({"weight_map": {"a": "shard-1.safetensors", "b": "shard-2.safetensors"}}).encode()
+
+    seed_hf_cache(hub_cache, "org/sharded-demo", "model.safetensors.index.json", index_bytes)
+    seed_hf_cache(hub_cache, "org/sharded-demo", "shard-1.safetensors", shard1_bytes)
+    obstore.put(backing, "shard-2.safetensors", shard2_bytes)
+
+    cache = tf.Cache(tf_cache_dir)
+    with tf.track_downloads() as progress:
+        got = tf.load_arrays(f"{repo_url}/model.safetensors.index.json", cache=cache).result()
+    cache.flush()
+
+    _check(got, WEIGHTS)
+    assert all("shard-2.safetensors" in call for call in remote_calls)
+    assert progress.snapshot() == (len(shard2_bytes), len(shard2_bytes))
+    assert _held(tf_cache_dir, "sources") == ["shard-2.safetensors"]
+    assert not (hub_cache / "models--org--sharded-demo" / "snapshots" / ("a" * 40) / "shard-2.safetensors").exists()
+
+    remote_calls.clear()
+    with tf.track_downloads() as warm:
+        got_again = tf.load_arrays(f"{repo_url}/model.safetensors.index.json", cache=tf.Cache(tf_cache_dir)).result()
+    _check(got_again, WEIGHTS)
+    assert remote_calls == []
+    assert warm.snapshot() == (0, 0)
+
+
+def test_hf_cached_npz_keeps_inflated_arrays_in_tensorferry_array_cache(tmp_path, monkeypatch):
+    hub_cache = tmp_path / "hf_hub"
+    tf_cache_dir = tmp_path / "tf_cache"
+    monkeypatch.setenv("HF_HUB_CACHE", str(hub_cache))
+
+    for method in ("get", "get_range", "head"):
+
+        def _fail(*args, _method=method, **kwargs):
+            raise AssertionError(f"unexpected network call: obstore.{_method}")
+
+        monkeypatch.setattr(obstore, method, _fail)
+
+    v1 = {"x": np.arange(1 << 16, dtype=np.float32)}
+    v2 = {"x": np.arange(1 << 16, dtype=np.float32) * 3.0}
+    seed_hf_cache(hub_cache, "org/npz-demo", "m.npz", _npz(v1), revision="main", commit="c" * 40)
+
+    url = "hf://org/npz-demo/m.npz"
+    cache = tf.Cache(tf_cache_dir)
+    _check(tf.load_arrays(url, cache=cache).result(), v1)
+    cache.flush()
+
+    assert _entries(tf_cache_dir, "sources") == []
+    assert len(_entries(tf_cache_dir, "arrays")) == 1
+
+    got = tf.load_arrays(url, cache=tf.Cache(tf_cache_dir)).result()
+    _check(got, v1)
+    assert all(_mapped(a) for a in got.values())
+
+    seed_hf_cache(hub_cache, "org/npz-demo", "m.npz", _npz(v2), revision="main", commit="d" * 40)
+    _check(tf.load_arrays(url, cache=tf.Cache(tf_cache_dir)).result(), v2)

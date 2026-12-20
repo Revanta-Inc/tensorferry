@@ -1,6 +1,8 @@
+import contextlib
 import mmap
 import os
 import posixpath
+import re
 from collections.abc import Buffer, Callable, Mapping
 from dataclasses import dataclass
 from functools import cache
@@ -137,6 +139,45 @@ class Blob:
         return fn(self.name, start, stop) if fn is not None else 0
 
 
+def _stat_file(path: Path) -> tuple[int, str]:
+    st = path.stat()
+    return st.st_size, f"{st.st_mtime_ns}-{st.st_ino}"
+
+
+def _read_file(path: Path, start: int, out: memoryview) -> int:
+    out = out.cast("B")
+    if not hasattr(os, "preadv"):  # Windows: no positioned reads
+        with path.open("rb", buffering=0) as handle:
+            handle.seek(start)
+            return handle.readinto(out) or 0
+    fd, done = os.open(path, os.O_RDONLY), 0
+    try:
+        while done < len(out):
+            n = os.preadv(fd, [out[done:]], start + done)
+            if n == 0:
+                break
+            done += n
+    finally:
+        os.close(fd)
+    return done
+
+
+def _fetch_file(path: Path, start: int, stop: int) -> np.ndarray:
+    out = np.empty(max(0, stop - start), np.uint8)
+    return out[: _read_file(path, start, memoryview(out))]
+
+
+def _fetch_file_into(path: Path, start: int, out: memoryview) -> None:
+    done = _read_file(path, start, out)
+    if done != out.nbytes:
+        raise EOFError(f"{path}: wanted {out.nbytes} bytes at {start}, got {done}")
+
+
+def _map_file(path: Path) -> mmap.mmap:
+    with path.open("rb") as handle:
+        return mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_COPY)
+
+
 class LocalStore:
     """Reads use independent file offsets. Replacing a file takes effect on the next open."""
 
@@ -151,8 +192,7 @@ class LocalStore:
         return self.root.as_uri()
 
     def stat(self, name: str) -> tuple[int, str]:
-        st = self.path(name).stat()
-        return st.st_size, f"{st.st_mtime_ns}-{st.st_ino}"
+        return _stat_file(self.path(name))
 
     def path(self, name: str) -> Path:
         path = (self.root / name).resolve()
@@ -164,34 +204,13 @@ class LocalStore:
         return self.path(name).stat().st_size
 
     def fetch(self, name: str, start: int, stop: int) -> Buffer:
-        out = np.empty(max(0, stop - start), np.uint8)
-        return out[: self._read(name, start, memoryview(out))]
+        return _fetch_file(self.path(name), start, stop)
 
     def fetch_into(self, name: str, start: int, out: memoryview) -> None:
-        done = self._read(name, start, out)
-        if done != out.nbytes:
-            raise EOFError(f"{self.path(name)}: wanted {out.nbytes} bytes at {start}, got {done}")
+        _fetch_file_into(self.path(name), start, out)
 
     def map(self, name: str) -> mmap.mmap:
-        with self.path(name).open("rb") as handle:
-            return mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_COPY)
-
-    def _read(self, name: str, start: int, out: memoryview) -> int:
-        out = out.cast("B")
-        if not hasattr(os, "preadv"):  # Windows: no positioned reads
-            with self.path(name).open("rb", buffering=0) as handle:
-                handle.seek(start)
-                return handle.readinto(out) or 0
-        fd, done = os.open(self.path(name), os.O_RDONLY), 0
-        try:
-            while done < len(out):
-                n = os.preadv(fd, [out[done:]], start + done)
-                if n == 0:
-                    break
-                done += n
-        finally:
-            os.close(fd)
-        return done
+        return _map_file(self.path(name))
 
 
 class MemoryStore:
@@ -229,7 +248,7 @@ _PROGRESS_CHUNK_BYTES = 512 << 10
 
 
 class ObjectStore:
-    """Hub authentication uses the supplied token or the locally configured Hugging Face token."""
+    """For ``hf://`` URLs, serves files from the local Hugging Face cache when present and uses the configured token."""
 
     def __init__(
         self,
@@ -241,6 +260,7 @@ class ObjectStore:
     ) -> None:
         # A store built from a URL is named by it, which is what a cache keys on.
         self.url: str | None = None
+        self._hub: _HubRef | None = None
         if isinstance(store, str):
             self.url = store.rstrip("/")
             options = dict(config.pop("client_options", None) or {})
@@ -253,6 +273,7 @@ class ObjectStore:
             elif "user_agent" not in options and not _has_header(options.get("default_headers") or {}, "user-agent"):
                 options["user_agent"] = _current_user_agent()
             if store.startswith("hf://"):
+                self._hub = _parse_hub_url(store)
                 if token := token or hub_token():
                     headers = dict(options.get("default_headers") or {})
                     if not _has_header(headers, "authorization"):
@@ -273,9 +294,19 @@ class ObjectStore:
         # By its URL: the underlying store's options may hold a token.
         return f"ObjectStore({self.url!r})" if self.url else f"ObjectStore({self.store!r})"
 
+    def _local_path(self, name: str) -> Path | None:
+        return None if self._hub is None else _hub_cache_path(self._hub, name)
+
+    def offers(self, name: str, method: str) -> bool:
+        if method in ("map", "fetch_into"):
+            return self._local_path(name) is not None
+        return method == "fetch_tail"
+
     def fetch(self, name: str, start: int, stop: int) -> Buffer:
         if stop <= start:
             return b""
+        if (local := self._local_path(name)) is not None:
+            return _fetch_file(local, start, stop)
         if self._is_remote and _download.get() is not None:
             result = obstore.get(self.store, name, options={"range": (start, stop)})
             stream = result.stream(min_chunk_size=_PROGRESS_CHUNK_BYTES)
@@ -305,7 +336,24 @@ class ObjectStore:
             _record_read(data)
         return data
 
+    def fetch_into(self, name: str, start: int, out: memoryview) -> None:
+        if (local := self._local_path(name)) is not None:
+            _fetch_file_into(local, start, out)
+            return
+        data = np.frombuffer(self.fetch(name, start, start + out.nbytes), np.uint8)
+        if data.size != out.nbytes:
+            raise EOFError(f"{name}: wanted {out.nbytes} bytes at {start}, got {data.size}")
+        np.frombuffer(out.cast("B"), np.uint8)[...] = data
+
+    def map(self, name: str) -> mmap.mmap:
+        if (local := self._local_path(name)) is not None:
+            return _map_file(local)
+        raise ValueError(f"{name} is not available locally")
+
     def fetch_tail(self, name: str, length: int) -> tuple[Buffer, int]:
+        if (local := self._local_path(name)) is not None:
+            size = local.stat().st_size
+            return _fetch_file(local, max(0, size - length), size), size
         result = obstore.get(self.store, name, options={"range": {"suffix": length}})
         data = result.bytes()
         if self._is_remote:
@@ -316,12 +364,16 @@ class ObjectStore:
         return self.stat(name)[0]
 
     def stat(self, name: str) -> tuple[int, str | None]:
+        if (local := self._local_path(name)) is not None:
+            return _stat_file(local)
         meta = obstore.head(self.store, name)
         version = meta.get("version") or meta.get("e_tag")
         return int(meta["size"]), None if version is None else str(version)
 
     def _remote_bytes(self, name: str, start: int, stop: int) -> int:
-        return max(0, stop - start) if self._is_remote else 0
+        if not self._is_remote or self._local_path(name) is not None:
+            return 0
+        return max(0, stop - start)
 
 
 class FsspecStore:
@@ -365,9 +417,19 @@ _FSSPEC_VERSIONS = ("generation", "version_id", "VersionId", "etag", "ETag", "md
 
 # huggingface_hub's URL prefixes for repositories that are not models.
 _HUB_KINDS = ("datasets/", "spaces/")
+_COMMIT_HASH_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
-def hub_url(url: str) -> str:
+@dataclass(frozen=True, slots=True)
+class _HubRef:
+    kind: str
+    namespace: str
+    repo: str
+    revision: str
+    prefix: tuple[str, ...]
+
+
+def _parse_hub_url(url: str) -> _HubRef:
     path = url.removeprefix("hf://").strip("/")
     kind = next((prefix for prefix in _HUB_KINDS if path.startswith(prefix)), "")
     parts = path.removeprefix(kind).split("/")
@@ -377,18 +439,72 @@ def hub_url(url: str) -> str:
             "e.g. hf://facebook/esm2_t6_8M_UR50D/model.safetensors"
         )
     repo, _, revision = parts[1].partition("@")
+    return _HubRef(kind, parts[0], repo, unquote(revision or "main"), tuple(parts[2:]))
+
+
+def _hub_home() -> Path:
+    if home := os.environ.get("HF_HOME", "").strip():
+        return Path(home).expanduser()
+    cache_home = os.environ.get("XDG_CACHE_HOME", "").strip()
+    return (Path(cache_home).expanduser() if cache_home else Path.home() / ".cache") / "huggingface"
+
+
+def _hub_cache_dir() -> Path:
+    for var in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        if value := os.environ.get(var, "").strip():
+            return Path(value).expanduser()
+    return _hub_home() / "hub"
+
+
+def _safe_relpath(raw: str) -> str | None:
+    if not raw or raw.startswith("/") or "\x00" in raw or "\\" in raw:
+        return None
+    normalized = posixpath.normpath(raw)
+    if normalized in ("", ".", "..") or normalized.startswith(("../", "/")):
+        return None
+    return normalized
+
+
+def _hub_cache_path(ref: _HubRef, name: str) -> Path | None:
+    if not name or name.startswith("/"):
+        return None
+    if not (_safe_relpath(ref.namespace) and _safe_relpath(ref.repo)):
+        return None
+    if not (rel := _safe_relpath(posixpath.join(*ref.prefix, name))):
+        return None
+    kind_dir = ref.kind.rstrip("/") or "models"
+    storage = _hub_cache_dir() / f"{kind_dir}--{ref.namespace}--{ref.repo}"
+    revision = ref.revision
+    if not _COMMIT_HASH_RE.match(revision):
+        if not (ref_rel := _safe_relpath(revision)):
+            return None
+        ref_path = storage / "refs" / ref_rel
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            if ref_path.is_file():
+                revision = ref_path.read_text(encoding="utf-8").strip()
+    if not (commit := _safe_relpath(revision)):
+        return None
+    pointer = storage / "snapshots" / commit / rel
+    with contextlib.suppress(OSError):
+        if pointer.is_file():
+            return pointer
+    return None
+
+
+def hub_url(url: str) -> str:
+    ref = _parse_hub_url(url)
     endpoint = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
-    revision = quote(unquote(revision or "main"), safe="")
-    return "/".join([endpoint, f"{kind}{parts[0]}/{repo}", "resolve", revision, *parts[2:]])
+    revision = quote(ref.revision, safe="")
+    return "/".join([endpoint, f"{ref.kind}{ref.namespace}/{ref.repo}", "resolve", revision, *ref.prefix])
 
 
 def hub_token() -> str | None:
     if token := os.environ.get("HF_TOKEN", "").strip():
         return token
-    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    home = Path(os.environ.get("HF_HOME") or cache_home / "huggingface")
+    home = _hub_home()
+    token_path = os.environ.get("HF_TOKEN_PATH", "").strip()
     try:
-        return Path(os.environ.get("HF_TOKEN_PATH") or home / "token").read_text().strip() or None
+        return (Path(token_path).expanduser() if token_path else home / "token").read_text().strip() or None
     except OSError:
         return None
 
